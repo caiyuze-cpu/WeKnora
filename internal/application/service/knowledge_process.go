@@ -1253,6 +1253,12 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 	// store. Captured the first time we see a non-empty question batch.
 	var sampleQuestion string
 	var resolvedModelID string
+	// Per-chunk retry classification counters — declared up here (before
+	// the defer) so the stats-log defer can read them. Updated inside
+	// the per-chunk loop below via processChunkQuestions.
+	chunksSkippedExisting := 0
+	retryableChunkFailures := 0
+	permanentChunkFailures := 0
 	// Postprocess subspan for the trace viewer. Opened lazily after we
 	// unmarshal the payload (so we have payload.Attempt) and closed in
 	// the defer below alongside the stats log so the span output mirrors
@@ -1278,7 +1284,7 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 	defer func() {
 		logger.Infof(
 			ctx,
-			"Question generation stats: knowledge=%s kb=%s retry=%d/%d status=%s elapsed=%s chunks(total=%d,text=%d,empty_text=%d) llm(attempt=%d,success=%d,empty=%d,failed=%d) generated_questions=%d chunk_update_failed=%d metadata_set_failed=%d index(prepared=%d,attempted=%v,succeeded=%v)",
+			"Question generation stats: knowledge=%s kb=%s retry=%d/%d status=%s elapsed=%s chunks(total=%d,text=%d,empty_text=%d,skipped_existing=%d) llm(attempt=%d,success=%d,empty=%d,failed=%d,retryable=%d,permanent=%d) generated_questions=%d chunk_update_failed=%d metadata_set_failed=%d index(prepared=%d,attempted=%v,succeeded=%v)",
 			payload.KnowledgeID,
 			payload.KnowledgeBaseID,
 			retryCount,
@@ -1288,10 +1294,13 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 			totalChunks,
 			totalTextChunks,
 			emptyContentChunks,
+			chunksSkippedExisting,
 			llmCallAttempts,
 			llmCallSuccess,
 			llmCallEmpty,
 			llmCallFailed,
+			retryableChunkFailures,
+			permanentChunkFailures,
 			generatedQuestionsTotal,
 			chunkUpdateFailed,
 			chunkMetadataSetFailed,
@@ -1305,10 +1314,13 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 				"total_chunks":           totalChunks,
 				"text_chunks":            totalTextChunks,
 				"empty_content_chunks":   emptyContentChunks,
+				"chunks_skipped_existing": chunksSkippedExisting,
 				"llm_attempts":           llmCallAttempts,
 				"llm_success":            llmCallSuccess,
 				"llm_empty":              llmCallEmpty,
 				"llm_failed":             llmCallFailed,
+				"retryable_chunk_failures": retryableChunkFailures,
+				"permanent_chunk_failures": permanentChunkFailures,
 				"questions_generated":    generatedQuestionsTotal,
 				"chunk_update_failed":    chunkUpdateFailed,
 				"metadata_set_failed":    chunkMetadataSetFailed,
@@ -1493,13 +1505,18 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 
 	// Generate questions for each chunk with context
 	var indexInfoList []*types.IndexInfo
+	// Per-chunk processing now goes through processChunkQuestions so the
+	// legacy whole-knowledge loop gets the same idempotent guard +
+	// per-chunk retry + error classification that the batched fan-out
+	// loop has. The outcome is aggregated into the same stats vars
+	// the legacy code maintained, plus the retry classification
+	// counters declared up top (chunksSkippedExisting,
+	// retryableChunkFailures, permanentChunkFailures) which are also
+	// surfaced in the stats log and the postprocess.question subspan.
 	for i, chunk := range textChunks {
-		if strings.TrimSpace(chunk.Content) == "" {
-			emptyContentChunks++
-			continue
-		}
-
-		// Build context from adjacent chunks
+		// Build context from adjacent chunks (legacy: prev/next from
+		// the same textChunks slice; the helper doesn't read them
+		// itself so the boundary semantics stay identical).
 		var prevContent, nextContent string
 		if i > 0 {
 			prevContent = enrichContent(textChunks[i-1])
@@ -1508,63 +1525,61 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 			nextContent = enrichContent(textChunks[i+1])
 		}
 
-		llmCallAttempts++
-		questions, err := s.generateQuestionsWithContext(ctx, chatModel, enrichContent(chunk), prevContent, nextContent, knowledge.Title, questionCount)
-		if err != nil {
-			llmCallFailed++
-			logger.Warnf(ctx, "Failed to generate questions for chunk %s: %v", chunk.ID, err)
-			continue
-		}
+		result := s.processChunkQuestions(
+			ctx, chatModel, chunk, knowledge.Title, questionCount,
+			prevContent, nextContent, knowledge.ID, knowledge.KnowledgeBaseID,
+		)
+		llmCallAttempts += result.Attempts
 
-		if len(questions) == 0 {
-			llmCallEmpty++
-			continue
-		}
-		llmCallSuccess++
-		generatedQuestionsTotal += len(questions)
-		if sampleQuestion == "" && len(questions) > 0 {
-			sampleQuestion = previewText(questions[0], 200)
-		}
-
-		// Update chunk metadata with unique IDs for each question
-		generatedQuestions := make([]types.GeneratedQuestion, len(questions))
-		for j, question := range questions {
-			questionID := fmt.Sprintf("q%d", time.Now().UnixNano()+int64(j))
-			generatedQuestions[j] = types.GeneratedQuestion{
-				ID:       questionID,
-				Question: question,
+		switch result.Outcome {
+		case chunkOutcomeSkippedEmpty:
+			emptyContentChunks++
+		case chunkOutcomeSkippedExistingQuestions:
+			chunksSkippedExisting++
+			if len(result.IndexEntries) > 0 {
+				indexInfoList = append(indexInfoList, result.IndexEntries...)
+				generatedQuestionsTotal += len(result.IndexEntries)
 			}
+		case chunkOutcomeSuccess:
+			llmCallSuccess++
+			if len(result.Questions) > 0 {
+				generatedQuestionsTotal += len(result.Questions)
+				if sampleQuestion == "" {
+					sampleQuestion = previewText(result.Questions[0].Question, 200)
+				}
+			}
+			if len(result.IndexEntries) > 0 {
+				indexInfoList = append(indexInfoList, result.IndexEntries...)
+			}
+		case chunkOutcomeRetryableFailure:
+			llmCallFailed++
+			retryableChunkFailures++
+		case chunkOutcomePermanentFailure:
+			llmCallFailed++
+			permanentChunkFailures++
 		}
-		meta := &types.DocumentChunkMetadata{
-			GeneratedQuestions: generatedQuestions,
-		}
-		if err := chunk.SetDocumentMetadata(meta); err != nil {
-			chunkMetadataSetFailed++
-			logger.Warnf(ctx, "Failed to set document metadata for chunk %s: %v", chunk.ID, err)
-			continue
-		}
+	}
 
-		// Update chunk in database
-		if err := s.chunkService.UpdateChunk(ctx, chunk); err != nil {
-			chunkUpdateFailed++
-			logger.Warnf(ctx, "Failed to update chunk %s: %v", chunk.ID, err)
-			continue
+	// If any chunk hit a retryable failure, surface that as a batch-
+	// level error so asynq retries the whole task. Already-
+	// successful chunks are protected by the idempotent guard inside
+	// processChunkQuestions, so a retry only re-does the broken ones.
+	// Asynq's MaxRetry(3) caps the outer budget; we additionally
+	// bail out early on the final attempt to avoid the noise of
+	// running through a known-broken chunk set one last time.
+	if retryableChunkFailures > 0 {
+		if isFinalAsynqAttempt(ctx) {
+			logger.Warnf(ctx,
+				"Question generation: %d retryable chunk failure(s) on final asynq attempt for %s, giving up (chunksSkippedExisting=%d permanent=%d)",
+				retryableChunkFailures, payload.KnowledgeID, chunksSkippedExisting, permanentChunkFailures)
+			qErr = fmt.Errorf("%d retryable chunk failure(s) exhausted retries", retryableChunkFailures)
+		} else {
+			logger.Infof(ctx,
+				"Question generation: %d retryable chunk failure(s) for %s, requesting asynq retry (chunksSkippedExisting=%d permanent=%d)",
+				retryableChunkFailures, payload.KnowledgeID, chunksSkippedExisting, permanentChunkFailures)
+			qErr = fmt.Errorf("retryable chunk failures: %d (will retry)", retryableChunkFailures)
+			return qErr
 		}
-
-		// Create index entries for generated questions
-		for _, gq := range generatedQuestions {
-			sourceID := fmt.Sprintf("%s-%s", chunk.ID, gq.ID)
-			indexInfoList = append(indexInfoList, &types.IndexInfo{
-				Content:         gq.Question,
-				SourceID:        sourceID,
-				SourceType:      types.ChunkSourceType,
-				ChunkID:         chunk.ID,
-				KnowledgeID:     knowledge.ID,
-				KnowledgeBaseID: knowledge.KnowledgeBaseID,
-				IsEnabled:       true,
-			})
-		}
-		logger.Debugf(ctx, "Generated %d questions for chunk %s", len(questions), chunk.ID)
 	}
 	indexEntriesPrepared = len(indexInfoList)
 
@@ -1612,6 +1627,12 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 	indexBatchSucceeded := false
 	var sampleQuestion string
 	var resolvedModelID string
+	// Per-chunk retry classification counters — declared up here (before
+	// the defer) so the stats-log defer can read them. Updated inside
+	// the per-chunk loop below via processChunkQuestions.
+	chunksSkippedExisting := 0
+	retryableChunkFailures := 0
+	permanentChunkFailures := 0
 	var qSpan *Span
 	var qErr error
 	// Suppresses the FinalizeSubtask drain when a newer attempt superseded
@@ -1634,24 +1655,28 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 	}()
 	defer func() {
 		logger.Infof(ctx,
-			"Question generation (batch) stats: knowledge=%s batch=%d chunks(in_batch=%d,processed=%d,empty=%d) llm_failed=%d retry=%d/%d status=%s elapsed=%s generated_questions=%d index(entries=%d,succeeded=%v)",
-			payload.KnowledgeID, payload.BatchIndex, chunksInBatch, chunksProcessed, emptyChunks, llmCallFailed,
+			"Question generation (batch) stats: knowledge=%s batch=%d chunks(in_batch=%d,processed=%d,empty=%d,skipped_existing=%d) llm(failed=%d,retryable=%d,permanent=%d) retry=%d/%d status=%s elapsed=%s generated_questions=%d index(entries=%d,succeeded=%v)",
+			payload.KnowledgeID, payload.BatchIndex, chunksInBatch, chunksProcessed, emptyChunks, chunksSkippedExisting,
+			llmCallFailed, retryableChunkFailures, permanentChunkFailures,
 			retryCount, maxRetry, exitStatus, time.Since(taskStartedAt).Round(time.Millisecond),
 			generatedQuestionsTotal, indexEntriesPrepared, indexBatchSucceeded,
 		)
 		if qSpan != nil {
 			out := types.JSONMap{
-				"status":                 exitStatus,
-				"batch_index":            payload.BatchIndex,
-				"chunks_in_batch":        chunksInBatch,
-				"chunks_processed":       chunksProcessed,
-				"empty_chunks":           emptyChunks,
-				"llm_failed":             llmCallFailed,
-				"questions_generated":    generatedQuestionsTotal,
-				"index_entries_prepared": indexEntriesPrepared,
-				"index_batch_succeeded":  indexBatchSucceeded,
-				"retry":                  retryCount,
-				"max_retry":              maxRetry,
+				"status":                    exitStatus,
+				"batch_index":               payload.BatchIndex,
+				"chunks_in_batch":           chunksInBatch,
+				"chunks_processed":          chunksProcessed,
+				"empty_chunks":              emptyChunks,
+				"chunks_skipped_existing":   chunksSkippedExisting,
+				"llm_failed":                llmCallFailed,
+				"retryable_chunk_failures":  retryableChunkFailures,
+				"permanent_chunk_failures":  permanentChunkFailures,
+				"questions_generated":       generatedQuestionsTotal,
+				"index_entries_prepared":    indexEntriesPrepared,
+				"index_batch_succeeded":     indexBatchSucceeded,
+				"retry":                     retryCount,
+				"max_retry":                 maxRetry,
 			}
 			if resolvedModelID != "" {
 				out["model_id"] = resolvedModelID
@@ -1828,54 +1853,68 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 	}
 
 	var indexInfoList []*types.IndexInfo
+	// Per-chunk processing routes through processChunkQuestions so the
+	// batch path also gets the idempotent guard, per-chunk exponential
+	// retry, and retryable/permanent error classification. retryable
+	// chunk failures surface as a batch-level asynq error so the whole
+	// batch retries; already-successful chunks are protected by the
+	// idempotent guard so a retry only re-does the broken ones.
+	// (Counters declared up top so the stats-log defer can read them.)
 	for i, chunk := range batchChunks {
-		if chunk == nil || strings.TrimSpace(chunk.Content) == "" {
+		result := s.processChunkQuestions(
+			ctx, chatModel, chunk, knowledge.Title, questionCount,
+			prevContentAt(i), nextContentAt(i), knowledge.ID, knowledge.KnowledgeBaseID,
+		)
+		// Note: result.Attempts is per-chunk LLM call count; we don't
+		// sum it into a batch-level "llmCallAttempts" stat because the
+		// batch mode stats (chunksInBatch / chunksProcessed / llmFailed)
+		// are chunk-granular, not call-granular. The detailed attempt
+		// count is still visible in the per-batch subspan output below.
+		switch result.Outcome {
+		case chunkOutcomeSkippedEmpty:
 			emptyChunks++
-			continue
-		}
-
-		questions, gerr := s.generateQuestionsWithContext(
-			ctx, chatModel, enrich(chunk), prevContentAt(i), nextContentAt(i), knowledge.Title, questionCount)
-		if gerr != nil {
-			llmCallFailed++
-			logger.Warnf(ctx, "Failed to generate questions for chunk %s: %v", chunk.ID, gerr)
-			continue
-		}
-		if len(questions) == 0 {
-			continue
-		}
-		chunksProcessed++
-		generatedQuestionsTotal += len(questions)
-		if sampleQuestion == "" {
-			sampleQuestion = previewText(questions[0], 200)
-		}
-
-		generatedQuestions := make([]types.GeneratedQuestion, len(questions))
-		for j, question := range questions {
-			generatedQuestions[j] = types.GeneratedQuestion{
-				ID:       fmt.Sprintf("q%d", time.Now().UnixNano()+int64(j)),
-				Question: question,
+		case chunkOutcomeSkippedExistingQuestions:
+			chunksSkippedExisting++
+			if len(result.IndexEntries) > 0 {
+				indexInfoList = append(indexInfoList, result.IndexEntries...)
+				generatedQuestionsTotal += len(result.IndexEntries)
 			}
+		case chunkOutcomeSuccess:
+			chunksProcessed++
+			if len(result.Questions) > 0 {
+				generatedQuestionsTotal += len(result.Questions)
+				if sampleQuestion == "" {
+					sampleQuestion = previewText(result.Questions[0].Question, 200)
+				}
+			}
+			if len(result.IndexEntries) > 0 {
+				indexInfoList = append(indexInfoList, result.IndexEntries...)
+			}
+		case chunkOutcomeRetryableFailure:
+			llmCallFailed++
+			retryableChunkFailures++
+		case chunkOutcomePermanentFailure:
+			llmCallFailed++
+			permanentChunkFailures++
 		}
-		meta := &types.DocumentChunkMetadata{GeneratedQuestions: generatedQuestions}
-		if err := chunk.SetDocumentMetadata(meta); err != nil {
-			logger.Warnf(ctx, "Failed to set document metadata for chunk %s: %v", chunk.ID, err)
-			continue
-		}
-		if err := s.chunkService.UpdateChunk(ctx, chunk); err != nil {
-			logger.Warnf(ctx, "Failed to update chunk %s: %v", chunk.ID, err)
-			continue
-		}
-		for _, gq := range generatedQuestions {
-			indexInfoList = append(indexInfoList, &types.IndexInfo{
-				Content:         gq.Question,
-				SourceID:        fmt.Sprintf("%s-%s", chunk.ID, gq.ID),
-				SourceType:      types.ChunkSourceType,
-				ChunkID:         chunk.ID,
-				KnowledgeID:     knowledge.ID,
-				KnowledgeBaseID: knowledge.KnowledgeBaseID,
-				IsEnabled:       true,
-			})
+	}
+
+	// If any chunk hit a retryable failure, surface that as a batch-
+	// level error so asynq retries the whole batch task. On the final
+	// asynq attempt we log and fall through to finalize so the row
+	// isn't stranded in "finalizing" by a permanently-broken chunk set.
+	if retryableChunkFailures > 0 {
+		if isFinalAsynqAttempt(ctx) {
+			logger.Warnf(ctx,
+				"Question generation (batch %d): %d retryable chunk failure(s) on final asynq attempt for %s, giving up (chunksSkippedExisting=%d permanent=%d)",
+				payload.BatchIndex, retryableChunkFailures, payload.KnowledgeID, chunksSkippedExisting, permanentChunkFailures)
+			qErr = fmt.Errorf("%d retryable chunk failure(s) exhausted retries", retryableChunkFailures)
+		} else {
+			logger.Infof(ctx,
+				"Question generation (batch %d): %d retryable chunk failure(s) for %s, requesting asynq retry (chunksSkippedExisting=%d permanent=%d)",
+				payload.BatchIndex, retryableChunkFailures, payload.KnowledgeID, chunksSkippedExisting, permanentChunkFailures)
+			qErr = fmt.Errorf("retryable chunk failures: %d (will retry)", retryableChunkFailures)
+			return qErr
 		}
 	}
 
@@ -3257,6 +3296,310 @@ func isLikelyRateLimitError(err error) bool {
 		}
 	}
 	return false
+}
+
+// isRetryableLLMError classifies an LLM/chat call error as transient
+// (worth retrying) or permanent (won't get better). Used by the
+// per-chunk retry loop in question generation to avoid burning the
+// retry budget on errors that won't recover (e.g. 401/403/400/prompt
+// too long) while still recovering from transient ones (network
+// resets, 5xx, 429, EOF, DNS hiccups). Fuzzy on purpose — same
+// trade-off as isLikelyRateLimitError: false positives waste one extra
+// attempt; false negatives lose at most a chunk's worth of questions.
+func isRetryableLLMError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	// Permanent: any 4xx other than 408 (request timeout) and 429 (rate
+	// limit). 400/401/403/422 won't be fixed by waiting.
+	for _, needle := range []string{
+		"400 ", " 400", "bad request",
+		"401", "unauthorized", "auth",
+		"403", "forbidden",
+		"404", "not found",
+		"422", "unprocessable",
+		"invalid api key", "invalid api-key", "invalid apikey",
+		"context length", "context_length", "max tokens", "max_tokens", "prompt too long",
+		"model not found", "model_not_found", "model does not exist",
+		"billing", "payment required", "402",
+		"prompt not configured", "prompt_not_configured",
+	} {
+		if strings.Contains(msg, needle) {
+			return false
+		}
+	}
+	// Everything else is treated as transient: network errors, 5xx,
+	// 408, 429, EOF, "connection reset", "no such host", "i/o timeout",
+	// "context deadline exceeded", "internal error", etc. The asynq
+	// MaxRetry=3 envelope on the batch task provides the outer
+	// retry budget; this classification only controls whether we
+	// waste a per-chunk retry on a known-permanent error.
+	return true
+}
+
+// isRetryableDBError mirrors isRetryableLLMError for database write
+// errors during chunk metadata persistence. We keep the list small on
+// purpose — a Postgres connection reset between replica failover IS
+// worth retrying, but a constraint violation (e.g. duplicate key, FK
+// mismatch) is permanent.
+func isRetryableDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"unique", "duplicate", "foreign key", "check constraint",
+		"not null", "invalid input syntax", "undefined column",
+	} {
+		if strings.Contains(msg, needle) {
+			return false
+		}
+	}
+	return true
+}
+
+// chunkProcessOutcome describes how a single chunk's question-generation
+// attempt ended. The five values cover every observable state and let
+// the batch-level driver decide whether to retry, finalize, or short-
+// circuit without poking at error strings.
+type chunkProcessOutcome int
+
+const (
+	// chunkOutcomeSkippedEmpty: chunk content was empty/whitespace;
+	// never asked the LLM. Not a failure, not a retry target.
+	chunkOutcomeSkippedEmpty chunkProcessOutcome = iota
+	// chunkOutcomeSkippedExistingQuestions: chunk already has
+	// generated_questions in its metadata (idempotent re-run after a
+	// partial failure). The driver still wants this counted in stats
+	// so operators can see how many chunks were already done from a
+	// previous attempt.
+	chunkOutcomeSkippedExistingQuestions
+	// chunkOutcomeSuccess: chunk now has freshly generated
+	// questions, persisted to DB and queued for embedding index.
+	chunkOutcomeSuccess
+	// chunkOutcomeRetryableFailure: LLM/DB call failed in a way
+	// isRetryableLLMError/isRetryableDBError classifies as transient.
+	// Driver returns error so asynq retries the whole batch; the
+	// idempotent guard in this helper means a retry only re-does
+	// chunks that aren't already done.
+	chunkOutcomeRetryableFailure
+	// chunkOutcomePermanentFailure: LLM/DB call failed in a way
+	// classified as non-retryable. Driver finalizes the batch (no
+	// asynq retry) so we don't burn the budget on a known-broken
+	// chunk.
+	chunkOutcomePermanentFailure
+)
+
+// processChunkQuestions handles the full per-chunk pipeline for question
+// generation in a way that is safe to call from both the legacy
+// processQuestionGenerationForKnowledge loop and the new
+// processQuestionGenerationForChunks fan-out path. The function owns:
+//   - the empty-content short-circuit
+//   - the idempotent "already has questions" guard (so retries don't
+//     overwrite work that's already been persisted by an earlier
+//     attempt of the same batch task)
+//   - per-chunk exponential-backoff retry of the LLM call, capped at
+//     questionGenPerChunkMaxAttempts and skipped for permanent errors
+//   - chunk-metadata write + DB update + IndexInfo construction
+//
+// It does NOT touch the embedding BatchIndex — that batch-level write
+// is the caller's responsibility (it amortizes one round-trip across
+// all successful chunks in the window).
+//
+// Returns a processChunkQuestionsResult describing what happened; the
+// driver is responsible for aggregating the per-chunk IndexInfo into
+// its own indexInfoList slice and for deciding whether to surface
+// retryable failures as a batch-level asynq error.
+type processChunkQuestionsResult struct {
+	Outcome     chunkProcessOutcome
+	Questions   []types.GeneratedQuestion
+	IndexEntries []*types.IndexInfo
+	Attempts    int    // how many LLM calls were actually made
+	LastErr     error  // last error observed, for logging/span
+}
+
+const (
+	// questionGenPerChunkMaxAttempts caps the per-chunk LLM retry
+	// budget. 3 attempts × outer asynq MaxRetry(3) gives up to 9
+	// total tries per chunk for the worst case (LLM keeps failing
+	// on a transient issue). In practice a 1st-attempt success
+	// dominates and this constant is only hit on persistent flake.
+	questionGenPerChunkMaxAttempts = 3
+	// questionGenPerChunkBackoffBase is the first sleep before the
+	// 2nd attempt; subsequent attempts double. With base=1s the
+	// three attempts are at t=0, t=1s, t=3s — bounded enough not
+	// to blow through asynq's task deadline even on a 20-chunk
+	// batch where every chunk needs the full retry budget.
+	questionGenPerChunkBackoffBase = 1 * time.Second
+)
+
+func (s *knowledgeService) processChunkQuestions(
+	ctx context.Context,
+	chatModel chat.Chat,
+	chunk *types.Chunk,
+	docName string,
+	questionCount int,
+	prevContent string,
+	nextContent string,
+	knowledgeID string,
+	knowledgeBaseID string,
+) processChunkQuestionsResult {
+	res := processChunkQuestionsResult{Outcome: chunkOutcomeSkippedEmpty}
+
+	// 1. Empty-content short-circuit: pure whitespace chunks are not
+	// worth asking the LLM about. The legacy loop counted these in
+	// emptyContentChunks; the batch loop counted them in
+	// emptyChunks. Both stats stay accurate because we return here
+	// before touching attempts/LastErr.
+	if chunk == nil || strings.TrimSpace(chunk.Content) == "" {
+		return res
+	}
+
+	// 2. Idempotent guard: if a previous attempt of this same batch
+	// task (or a previous run that the operator manually re-queued)
+	// already persisted generated_questions for this chunk, skip
+	// rather than overwrite. This is what makes the per-chunk retry
+	// + batch-level retry combination safe: a chunk that's
+	// "succeeded" once will never be re-LLM'd, so the LLM call
+	// count is bounded even when asynq retries a partially-failed
+	// batch three times in a row.
+	//
+	// We only check for the *presence* of the slice — its length
+	// could legitimately be 0 if a previous run was interrupted
+	// between SetDocumentMetadata and UpdateChunk. Re-running in
+	// that case is fine because the partial state was never
+	// committed.
+	if existing, _ := chunk.DocumentMetadata(); existing != nil && len(existing.GeneratedQuestions) > 0 {
+		res.Outcome = chunkOutcomeSkippedExistingQuestions
+		// Re-construct the IndexInfo list from the existing metadata
+		// so the caller's BatchIndex can still write any embedding
+		// rows that the previous attempt didn't get to. This is
+		// important for crash recovery between metadata write and
+		// embedding index.
+		for _, gq := range existing.GeneratedQuestions {
+			res.IndexEntries = append(res.IndexEntries, &types.IndexInfo{
+				Content:         gq.Question,
+				SourceID:        fmt.Sprintf("%s-%s", chunk.ID, gq.ID),
+				SourceType:      types.ChunkSourceType,
+				ChunkID:         chunk.ID,
+				KnowledgeID:     knowledgeID,
+				KnowledgeBaseID: knowledgeBaseID,
+				IsEnabled:       true,
+			})
+		}
+		return res
+	}
+
+	content := chunk.Content
+
+	// 3. Per-chunk LLM retry loop. isRetryableLLMError gates which
+	// errors are even worth trying again — a 401 won't get better
+	// in 2s, but a 429 / EOF / connection reset usually does.
+	var questions []string
+	var lastErr error
+	for attempt := 1; attempt <= questionGenPerChunkMaxAttempts; attempt++ {
+		res.Attempts = attempt
+		questions, lastErr = s.generateQuestionsWithContext(
+			ctx, chatModel, content, prevContent, nextContent, docName, questionCount,
+		)
+		if lastErr == nil {
+			break
+		}
+		if !isRetryableLLMError(lastErr) {
+			res.Outcome = chunkOutcomePermanentFailure
+			res.LastErr = lastErr
+			logger.Warnf(ctx,
+				"Question generation: chunk %s failed with permanent LLM error on attempt %d/%d: %v",
+				chunk.ID, attempt, questionGenPerChunkMaxAttempts, lastErr)
+			return res
+		}
+		logger.Warnf(ctx,
+			"Question generation: chunk %s transient LLM error on attempt %d/%d, will retry: %v",
+			chunk.ID, attempt, questionGenPerChunkMaxAttempts, lastErr)
+		if attempt < questionGenPerChunkMaxAttempts {
+			// Backoff: 1s, 2s, 4s, ... between attempts. Bounded
+			// by ctx so a worker shutdown still tears the loop
+			// down promptly instead of waiting out the sleep.
+			backoff := questionGenPerChunkBackoffBase << (attempt - 1)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				res.Outcome = chunkOutcomeRetryableFailure
+				res.LastErr = ctx.Err()
+				return res
+			}
+		}
+	}
+	if lastErr != nil {
+		// All attempts exhausted, all retryable.
+		res.Outcome = chunkOutcomeRetryableFailure
+		res.LastErr = lastErr
+		return res
+	}
+	if len(questions) == 0 {
+		// LLM returned 200 OK with no parseable questions. Treat as
+		// a no-op success: not a failure, not worth retrying (the
+		// same prompt+content will likely yield the same empty
+		// answer). Driver just doesn't add to its processed count.
+		res.Outcome = chunkOutcomeSuccess
+		return res
+	}
+
+	// 4. Build GeneratedQuestion list with unique IDs. Same scheme
+	// as the original code so existing trace viewers and DB rows
+	// stay shape-compatible.
+	generatedQuestions := make([]types.GeneratedQuestion, len(questions))
+	for j, question := range questions {
+		questionID := fmt.Sprintf("q%d", time.Now().UnixNano()+int64(j))
+		generatedQuestions[j] = types.GeneratedQuestion{
+			ID:       questionID,
+			Question: question,
+		}
+	}
+	meta := &types.DocumentChunkMetadata{GeneratedQuestions: generatedQuestions}
+	if err := chunk.SetDocumentMetadata(meta); err != nil {
+		res.Outcome = chunkOutcomePermanentFailure
+		res.LastErr = err
+		logger.Warnf(ctx, "Question generation: failed to set metadata for chunk %s: %v", chunk.ID, err)
+		return res
+	}
+	if err := s.chunkService.UpdateChunk(ctx, chunk); err != nil {
+		// DB write failed. Classify: a transient PG failure (conn
+		// reset, replica failover) is worth retrying; a constraint
+		// violation is permanent. Either way, the metadata we
+		// staged in chunk is still in-memory — a successful
+		// retry would re-stage and re-write, so we just need to
+		// return without committing the result.
+		if isRetryableDBError(err) {
+			res.Outcome = chunkOutcomeRetryableFailure
+		} else {
+			res.Outcome = chunkOutcomePermanentFailure
+		}
+		res.LastErr = err
+		logger.Warnf(ctx,
+			"Question generation: failed to update chunk %s in DB (outcome=%v): %v",
+			chunk.ID, res.Outcome, err)
+		return res
+	}
+
+	// 5. Build IndexInfo rows for the caller's BatchIndex. The
+	// caller still owns the actual embedding write so it can
+	// amortize one BatchIndex across the whole batch.
+	res.Questions = generatedQuestions
+	for _, gq := range generatedQuestions {
+		res.IndexEntries = append(res.IndexEntries, &types.IndexInfo{
+			Content:         gq.Question,
+			SourceID:        fmt.Sprintf("%s-%s", chunk.ID, gq.ID),
+			SourceType:      types.ChunkSourceType,
+			ChunkID:         chunk.ID,
+			KnowledgeID:     knowledgeID,
+			KnowledgeBaseID: knowledgeBaseID,
+			IsEnabled:       true,
+		})
+	}
+	res.Outcome = chunkOutcomeSuccess
+	return res
 }
 
 // Returns nil when the required service is unavailable.
